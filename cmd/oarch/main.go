@@ -13,9 +13,11 @@ import (
 	"os"
 	"strings"
 
+	"github.com/openarch/oarch/internal/analyze"
 	"github.com/openarch/oarch/internal/extract"
 	"github.com/openarch/oarch/internal/model"
 	"github.com/openarch/oarch/internal/parser"
+	"github.com/openarch/oarch/internal/simulate"
 	"github.com/openarch/oarch/internal/writer"
 )
 
@@ -28,6 +30,10 @@ func main() {
 		cmdDescribe(os.Args[2:])
 	case "check":
 		cmdCheck(os.Args[2:])
+	case "plan":
+		cmdPlan(os.Args[2:])
+	case "analyze":
+		cmdAnalyze(os.Args[2:])
 	case "fmt":
 		cmdFmt(os.Args[2:])
 	default:
@@ -72,10 +78,77 @@ func cmdCheck(args []string) {
 	for _, e := range m.Edges {
 		fmt.Printf("  %s --%s--> %s\n", e.From, e.Kind, e.To)
 	}
+
+	rep := simulate.Check(m)
+	fmt.Println()
+	if len(rep.Diagnostics) == 0 {
+		fmt.Println("✓ no problems found")
+		return
+	}
+	for _, d := range rep.Diagnostics {
+		fmt.Println(d)
+	}
+	fmt.Printf("\n%d error(s), %d total finding(s)\n", rep.Errors(), len(rep.Diagnostics))
+	if !rep.OK() {
+		os.Exit(1)
+	}
 }
 
 func cmdFmt(args []string) {
 	os.Stdout.Write(writer.Write(mustParse(args, "fmt")))
+}
+
+func cmdPlan(args []string) {
+	fs := flag.NewFlagSet("plan", flag.ExitOnError)
+	write := fs.Bool("w", false, "write changes back to the input file in place")
+	out := fs.String("o", "", "write output to file (default: stdout)")
+	fs.Parse(reorderFlags(args))
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: oarch plan <file.oarch.md> [-w | -o out.oarch.md]")
+		os.Exit(2)
+	}
+	path := fs.Arg(0)
+	src, err := os.ReadFile(path)
+	if err != nil {
+		die(err)
+	}
+	m, err := parser.Parse(src)
+	if err != nil {
+		die(err)
+	}
+
+	res := analyze.Plan(src, m)
+	for _, w := range res.Warns {
+		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	for _, u := range res.Updates {
+		fmt.Fprintf(os.Stderr, "  line %d [%s]: %s -> %s\n", u.Line, u.Target, u.Before, u.After)
+	}
+	fmt.Fprintf(os.Stderr, "%d annotation(s) updated\n", len(res.Updates))
+
+	switch {
+	case *write:
+		if err := os.WriteFile(path, res.Source, 0o644); err != nil {
+			die(err)
+		}
+	case *out != "":
+		if err := os.WriteFile(*out, res.Source, 0o644); err != nil {
+			die(err)
+		}
+	default:
+		os.Stdout.Write(res.Source)
+	}
+}
+
+func cmdAnalyze(args []string) {
+	m := mustParse(args, "analyze")
+	g := analyze.New(m)
+	fmt.Printf("%-24s %5s %5s %5s %5s %-7s\n", "component", "in", "out", "deps", "depth", "risk")
+	for _, n := range g.Nodes() {
+		b := g.BlastRadius(n)
+		fmt.Printf("%-24s %5d %5d %5d %5d %-7s\n",
+			n, g.FanIn(n), g.FanOut(n), b.Dependents, b.Depth, analyze.RiskBand(b))
+	}
 }
 
 func mustParse(args []string, name string) *model.Model {
@@ -121,7 +194,7 @@ func orNone(s string) string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: oarch <describe|check|fmt> ...")
+	fmt.Fprintln(os.Stderr, "usage: oarch <describe|check|plan|analyze|fmt> ...")
 	os.Exit(2)
 }
 
